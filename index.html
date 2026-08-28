@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>台灣捷運建造大亨</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { display: flex; height: 100vh; font-family: 'PingFang TC', 'Microsoft JhengHei', sans-serif; }
+        #sidebar { width: 320px; background: #1e293b; color: #f8fafc; padding: 20px; display: flex; flex-direction: column; gap: 16px; z-index: 1000; box-shadow: 2px 0 10px rgba(0,0,0,0.3); }
+        #map { flex: 1; height: 100%; cursor: crosshair; }
+        h1 { font-size: 1.3rem; border-bottom: 2px solid #334155; padding-bottom: 10px; color: #38bdf8; }
+        .control-group { display: flex; flex-direction: column; gap: 6px; }
+        label { font-size: 0.85rem; font-weight: bold; color: #94a3b8; }
+        input, select, button { padding: 10px; border-radius: 6px; border: none; font-size: 0.9rem; }
+        input { background: #334155; color: white; outline: none; }
+        button { background: #0284c7; color: white; cursor: pointer; font-weight: bold; transition: background 0.2s; }
+        button:hover { background: #0369a1; }
+        .btn-warning { background: #f59e0b; color: #0f172a; }
+        .btn-warning:hover { background: #d97706; color: white; }
+        .btn-danger { background: #ef4444; }
+        .btn-danger:hover { background: #dc2626; }
+        .stats { background: #0f172a; padding: 14px; border-radius: 8px; font-size: 0.9rem; border: 1px solid #334155; }
+        .stats p { margin-bottom: 6px; display: flex; justify-content: space-between; }
+        .color-picker { display: flex; gap: 10px; margin-top: 4px; }
+        .color-btn { width: 32px; height: 32px; border-radius: 50%; border: 2px solid #ffffff; cursor: pointer; transition: transform 0.1s; }
+        .color-btn:hover { transform: scale(1.1); }
+        .color-btn.active { outline: 3px solid #f59e0b; }
+        .hint { font-size: 0.8rem; color: #38bdf8; margin-top: -4px; }
+    </style>
+</head>
+<body>
+    <div id="sidebar">
+        <h1>🚆 台灣捷運大亨</h1>
+        
+        <div class="control-group">
+            <label for="station-name">下一步建造的站名：</label>
+            <input type="text" id="station-name" placeholder="留空將自動命名（如：捷運站 1）">
+        </div>
+
+        <div class="control-group">
+            <label>選擇捷運路線：</label>
+            <div class="color-picker">
+                <div class="color-btn active" style="background:#e11d48" data-color="#e11d48" data-name="紅線"></div>
+                <div class="color-btn" style="background:#2563eb" data-color="#2563eb" data-name="藍線"></div>
+                <div class="color-btn" style="background:#16a34a" data-color="#16a34a" data-name="綠線"></div>
+                <div class="color-btn" style="background:#d97706" data-color="#d97706" data-name="黃線"></div>
+                <div class="color-btn" style="background:#9333ea" data-color="#9333ea" data-name="紫線"></div>
+            </div>
+        </div>
+
+        <div class="control-group">
+            <button id="finish-line-btn">切斷軌道連線 (開啟新支線)</button>
+            <button id="undo-btn" class="btn-warning">↩️ 回上一步 (Ctrl+Z)</button>
+        </div>
+
+        <div class="stats">
+            <p><span>已建車站：</span><strong id="station-count">0</strong></p>
+            <p><span>軌道段數：</span><strong id="line-count">0</strong></p>
+            <p><span>當前選擇路線：</span><strong id="current-line-text" style="color:#e11d48">紅線</strong></p>
+        </div>
+
+        <p class="hint">💡 提示：軌道將自動貼合實體道路走向鋪設。</p>
+        <button id="clear-btn" class="btn-danger">清空全台捷運路網</button>
+    </div>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        const map = L.map('map').setView([23.8, 120.95], 8);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 18,
+            attribution: '© OpenStreetMap'
+        }).addTo(map);
+
+        let stationCounter = 1;
+        let totalStations = 0;
+        let totalTracks = 0;
+        let activeColor = '#e11d48';
+        let activeLineName = '紅線';
+        let lastStationLatLng = null;
+
+        const historyStack = [];
+
+        const stationNameInput = document.getElementById('station-name');
+        const stationCountEl = document.getElementById('station-count');
+        const lineCountEl = document.getElementById('line-count');
+        const currentLineTextEl = document.getElementById('current-line-text');
+
+        // 切換路線顏色
+        document.querySelectorAll('.color-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.color-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                activeColor = btn.getAttribute('data-color');
+                activeLineName = btn.getAttribute('data-name');
+                currentLineTextEl.textContent = activeLineName;
+                currentLineTextEl.style.color = activeColor;
+                lastStationLatLng = null;
+            });
+        });
+
+        // 結束當前軌道連線
+        document.getElementById('finish-line-btn').addEventListener('click', () => {
+            lastStationLatLng = null;
+        });
+
+        // 呼叫 OSRM API 計算沿著馬路的路線
+        async function getRoadRoute(startLatLng, endLatLng) {
+            const url = `https://router.project-osrm.org/route/v1/driving/${startLatLng.lng},${startLatLng.lat};${endLatLng.lng},${endLatLng.lat}?overview=full&geometries=geojson`;
+            try {
+                const response = await fetch(url);
+                const data = await response.json();
+                if (data.routes && data.routes.length > 0) {
+                    // OSRM 回傳 [經度, 緯度]， Leaflet 需要 [緯度, 經度]
+                    return data.routes[0].geometry.coordinates.map(coord => [coord[1], coord[0]]);
+                }
+            } catch (err) {
+                console.warn('路徑規劃伺服器繁忙，改用直線連接', err);
+            }
+            // 若失敗則退回直接連直線
+            return [[startLatLng.lat, startLatLng.lng], [endLatLng.lat, endLatLng.lng]];
+        }
+
+        // 點擊地圖建造捷運站與道路軌道
+        map.on('click', async function(e) {
+            const latlng = e.latlng;
+            let name = stationNameInput.value.trim();
+            if(!name) {
+                name = `捷運站 ${stationCounter++}`;
+            } else {
+                stationNameInput.value = '';
+            }
+
+            // 建立車站地標
+            const marker = L.circleMarker(latlng, {
+                radius: 7,
+                fillColor: "#ffffff",
+                color: activeColor,
+                weight: 4,
+                opacity: 1,
+                fillOpacity: 1
+            }).addTo(map);
+
+            marker.bindPopup(`<b>${name}</b><br>路線：<span style="color:${activeColor}">${activeLineName}</span>`).openPopup();
+            totalStations++;
+
+            const currentLineColor = activeColor;
+            const currentLineName = activeLineName;
+            const previousLatLng = lastStationLatLng;
+            
+            lastStationLatLng = latlng;
+
+            const historyItem = {
+                marker: marker,
+                polyline: null,
+                prevLatLng: previousLatLng,
+                undone: false
+            };
+            historyStack.push(historyItem);
+
+            updateStats();
+
+            // 如果有前站，非同步計算道路軌道並繪製
+            if (previousLatLng) {
+                const routePath = await getRoadRoute(previousLatLng, latlng);
+                
+                // 確保在計算期間使用者沒有按 Undo 撤銷這一步
+                if (!historyItem.undone) {
+                    const polyline = L.polyline(routePath, {
+                        color: currentLineColor,
+                        weight: 6,
+                        opacity: 0.85
+                    }).addTo(map);
+                    
+                    historyItem.polyline = polyline;
+                    totalTracks++;
+                    updateStats();
+                }
+            }
+        });
+
+        // 回上一步功能 (Undo)
+        function undo() {
+            if (historyStack.length === 0) return;
+
+            const lastAction = historyStack.pop();
+            lastAction.undone = true;
+
+            if (lastAction.marker) {
+                map.removeLayer(lastAction.marker);
+                totalStations--;
+            }
+
+            if (lastAction.polyline) {
+                map.removeLayer(lastAction.polyline);
+                totalTracks--;
+            }
+
+            lastStationLatLng = lastAction.prevLatLng;
+            updateStats();
+        }
+
+        document.getElementById('undo-btn').addEventListener('click', undo);
+
+        document.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+                undo();
+            }
+        });
+
+        // 清空所有內容
+        document.getElementById('clear-btn').addEventListener('click', () => {
+            if(confirm('確定要清空全台灣的所有捷運站與軌道嗎？')) {
+                historyStack.forEach(item => {
+                    item.undone = true;
+                    if (item.marker) map.removeLayer(item.marker);
+                    if (item.polyline) map.removeLayer(item.polyline);
+                });
+                historyStack.length = 0;
+                totalStations = 0;
+                totalTracks = 0;
+                stationCounter = 1;
+                lastStationLatLng = null;
+                updateStats();
+            }
+        });
+
+        function updateStats() {
+            stationCountEl.textContent = totalStations;
+            lineCountEl.textContent = totalTracks;
+        }
+    </script>
+</body>
+</html>
